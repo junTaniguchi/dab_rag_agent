@@ -1,0 +1,65 @@
+# log_model -> register_model -> agents.deploy() -> put_ai_gateway を実行するジョブ。
+# 手動実行（`databricks bundle run rag_agent_deploy_job -t dev`）を想定し、既定ではscheduleを
+# 付けていない（Agentのデプロイはモデル/プロンプト改訂のタイミングで都度行うものであり、
+# ETLのような定期実行には向かないため。project Aのrag_pipeline_jobとは性質が異なる）。
+#
+# ★実機での発見: `databricks bundle run` で永続ジョブとして実行すると、agent.pyが
+# `rag_agent`パッケージ内の兄弟モジュール（config.py等）をimportする構成の場合
+# `mlflow.pyfunc.log_model` の Models-from-code ローダーが
+# `ImportError: cannot import name 'config'（または'prompts'）from 'rag_agent'` で
+# 再現性をもって失敗することを確認した（10回以上実行して確認。job_idを変えても、
+# performance_target: STANDARDを明示しても解消しなかった）。一方 `databricks jobs submit`
+# （ワンショットジョブ）では全く同じコード・依存関係で毎回成功した。根本原因は特定できて
+# いないが、回避策として src/rag_agent/agent.py を意図的に自己完結（sibling importなし）に
+# 書き換えて解消した（agent.py冒頭のコメント参照）。
+resources:
+  jobs:
+    rag_agent_deploy_job:
+      name: rag_agent_deploy_job
+
+      tasks:
+        - task_key: deploy_agent
+          spark_python_task:
+            python_file: ../src/rag_agent/deploy.py
+            parameters:
+              - "--src_root"
+              # `__file__` がspark_python_taskでも使えないことを実機で確認したため
+              # （deploy.py冒頭のコメント参照）、srcの絶対パスを明示的に渡す。
+              - ${workspace.file_path}/src
+              - "--catalog"
+              - ${var.catalog}
+              - "--upstream_schema"
+              - ${var.upstream_schema}
+              - "--schema"
+              - ${resources.schemas.rag_agent_schema.name}
+              - "--warehouse_id"
+              - ${var.warehouse_id}
+              - "--llm_endpoint"
+              - ${var.llm_endpoint}
+              - "--agent_model_name"
+              - ${var.agent_model_name}
+          environment_key: default
+
+        - task_key: configure_ai_gateway
+          depends_on:
+            - task_key: deploy_agent
+          spark_python_task:
+            python_file: ../src/rag_agent/configure_gateway.py
+            parameters:
+              - "--endpoint_name"
+              # deploy.py と同じ命名規則（deploy.py 参照）。
+              - ${resources.schemas.rag_agent_schema.name}_${var.agent_model_name}
+          environment_key: default
+
+      environments:
+        - environment_key: default
+          spec:
+            # project Aと同じ理由（README「Lakeflow実装で共通して踏まえた技術的注意点」参照）:
+            # 旧 client: "1" は Invalid platform channel Client-1 で失敗する。
+            environment_version: "2"
+            dependencies:
+              - mlflow[databricks]>=3.0
+              - databricks-sdk>=0.60
+              - databricks-agents>=1.10
+              - databricks-langchain>=0.9
+              - langchain>=0.3

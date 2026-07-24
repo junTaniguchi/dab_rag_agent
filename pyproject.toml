@@ -1,0 +1,31 @@
+[project]
+name = "dab-rag-agent"
+version = "0.1.0"
+description = "RAG Agent (MCP + LLMOps) over the AI Search Index built by dab_data_platform"
+requires-python = ">=3.11"
+dependencies = [
+    "mlflow[databricks]>=3.0",
+    "databricks-sdk>=0.60",
+    "databricks-agents>=1.10",
+    "databricks-langchain>=0.9",
+    "langchain>=0.3",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+markers = [
+    "integration: requires a deployed workspace (env vars RAG_DAB_*). Skipped by default.",
+]
+addopts = "-m 'not integration'"
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+where = ["src"]

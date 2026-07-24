@@ -1,0 +1,15 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+*.db
+
+# Databricks Asset Bundles
+.databricks/
+
+# Testing
+.pytest_cache/
+
+# OS
+.DS_Store

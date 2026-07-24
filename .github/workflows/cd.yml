@@ -1,0 +1,65 @@
+name: CD
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      target:
+        description: "デプロイ先ターゲット (databricks.yml の targets キー)"
+        required: true
+        default: "dev"
+        type: choice
+        options:
+          - dev
+          - prod
+      deploy_agent:
+        description: "rag_agent_deploy_job（Agentの再デプロイ + AI Gateway設定試行。~15分・LLM呼び出しを伴う）も実行する"
+        required: false
+        default: false
+        type: boolean
+
+jobs:
+  deploy:
+    name: Deploy bundle
+    runs-on: ubuntu-latest
+    # main ブランチへの通常pushは dev、workflow_dispatch で prod を選んだ場合のみ prod environment を使う。
+    # prod environment に Required reviewers を設定しておくと、ここで承認待ちになる。
+    environment: ${{ github.event.inputs.target == 'prod' && 'prod' || 'dev' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Databricks CLI
+        uses: databricks/setup-cli@main
+
+      - name: Deploy bundle
+        env:
+          DATABRICKS_HOST: ${{ secrets.DATABRICKS_HOST }}
+          DATABRICKS_CLIENT_ID: ${{ secrets.DATABRICKS_CLIENT_ID }}
+          DATABRICKS_CLIENT_SECRET: ${{ secrets.DATABRICKS_CLIENT_SECRET }}
+          # BUNDLE_VAR_<変数名> は databricks.yml の variables.warehouse_id を上書きする
+          # Databricks Asset Bundles 公式の変数上書き機構。warehouse_id は機密情報ではないため
+          # secrets ではなく repository variable (vars) から渡す。
+          BUNDLE_VAR_warehouse_id: ${{ vars.DATABRICKS_WAREHOUSE_ID }}
+        run: databricks bundle deploy -t ${{ github.event.inputs.target || 'dev' }}
+
+      - name: Apply UC Functions（認可ロジック）
+        env:
+          DATABRICKS_HOST: ${{ secrets.DATABRICKS_HOST }}
+          DATABRICKS_CLIENT_ID: ${{ secrets.DATABRICKS_CLIENT_ID }}
+          DATABRICKS_CLIENT_SECRET: ${{ secrets.DATABRICKS_CLIENT_SECRET }}
+          BUNDLE_VAR_warehouse_id: ${{ vars.DATABRICKS_WAREHOUSE_ID }}
+        run: databricks bundle run rag_uc_functions_job -t ${{ github.event.inputs.target || 'dev' }}
+
+      # rag_agent_deploy_job（Model Serving Endpointの作成・更新。最大15分・LLM呼び出しを伴う）と
+      # rag_eval_job（LLM Judgeによる評価。LLM呼び出しを伴う）は、project Aの rag_pipeline_job と
+      # 同じ理由で自動実行の対象外にしている（コスト・実行時間の都合上、モデル/プロンプト改訂の
+      # タイミングで手動 workflow_dispatch から明示的に実行する運用とする）。
+      - name: Deploy Agent（手動オプトイン時のみ）
+        if: ${{ github.event.inputs.deploy_agent == 'true' }}
+        env:
+          DATABRICKS_HOST: ${{ secrets.DATABRICKS_HOST }}
+          DATABRICKS_CLIENT_ID: ${{ secrets.DATABRICKS_CLIENT_ID }}
+          DATABRICKS_CLIENT_SECRET: ${{ secrets.DATABRICKS_CLIENT_SECRET }}
+          BUNDLE_VAR_warehouse_id: ${{ vars.DATABRICKS_WAREHOUSE_ID }}
+        run: databricks bundle run rag_agent_deploy_job -t ${{ github.event.inputs.target || 'dev' }}

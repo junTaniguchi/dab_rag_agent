@@ -1,0 +1,45 @@
+# 評価データセットの投入(eval_dataset_schema.sql) -> Agent Evaluationの実行(run_evaluation.py)
+resources:
+  jobs:
+    rag_eval_job:
+      name: rag_eval_job
+
+      tasks:
+        - task_key: seed_eval_dataset
+          sql_task:
+            warehouse_id: ${var.warehouse_id}
+            file:
+              path: ../eval/eval_dataset_schema.sql
+            parameters:
+              catalog: ${var.catalog}
+              schema: ${resources.schemas.rag_agent_schema.name}
+
+        - task_key: run_evaluation
+          depends_on:
+            - task_key: seed_eval_dataset
+          spark_python_task:
+            python_file: ../eval/run_evaluation.py
+            parameters:
+              - "--src_root"
+              - ${workspace.file_path}/src
+              - "--catalog"
+              - ${var.catalog}
+              - "--schema"
+              - ${resources.schemas.rag_agent_schema.name}
+              - "--upstream_schema"
+              - ${var.upstream_schema}
+              - "--warehouse_id"
+              - ${var.warehouse_id}
+              - "--llm_endpoint"
+              - ${var.llm_endpoint}
+          environment_key: default
+
+      environments:
+        - environment_key: default
+          spec:
+            environment_version: "2"
+            dependencies:
+              - mlflow[databricks]>=3.0
+              - databricks-sdk>=0.60
+              - databricks-langchain>=0.9
+              - langchain>=0.3

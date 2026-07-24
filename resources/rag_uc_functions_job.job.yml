@@ -1,0 +1,24 @@
+# functions/get_user_clearance_level.sql をSQLウェアハウス上で適用するジョブ。
+# プロジェクトB独自のスキーマ（resources/rag_agent_unity_catalog.yml）に
+# 認可ロジックのUC Functionを作成する。プロジェクトAのスキーマには一切書き込まない。
+resources:
+  jobs:
+    rag_uc_functions_job:
+      name: rag_uc_functions_job
+
+      tasks:
+        - task_key: apply_uc_functions
+          sql_task:
+            warehouse_id: ${var.warehouse_id}
+            file:
+              path: ../functions/get_user_clearance_level.sql
+            parameters:
+              catalog: ${var.catalog}
+              # プロジェクトB自身のスキーマ。dev targetではmode: developmentにより
+              # dev_<user>_プレフィックスが自動付与されるため、rag_pipeline_job.job.yml
+              # (project A) と同じ理由でリソース参照を使う。
+              schema: ${resources.schemas.rag_agent_schema.name}
+              # プロジェクトAのGoldテーブルの完全修飾名（読み取り専用の外部依存）。
+              # upstream_schema はproject Aのbundle stateを直接参照できないため
+              # プレーンな変数として持っている（databricks.yml参照）。
+              upstream_gold_table: ${var.catalog}.${var.upstream_schema}.gold_document_chunks_for_search

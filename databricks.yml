@@ -1,0 +1,71 @@
+# dab_rag_agent — RAG Agent + Managed MCP + LLMOps (MLflow 3.0)
+#
+# Databricks Free Edition (workspace: dbc-a2d384f2-d156) 向け DAB。
+# dab_data_platform（プロジェクトA）が作成した AI Search Index / Gold テーブルを
+# 完全修飾名でのみ参照する（プロジェクトAのコード・リポジトリは一切importしない）。
+bundle:
+  name: dab_rag_agent
+
+variables:
+  catalog:
+    description: プロジェクトA・プロジェクトB共通で使う既存の Unity Catalog カタログ名（Free Editionでは新規カタログを作らず既定の workspace を使う）
+    default: workspace
+
+  # --- プロジェクトAへの外部依存（読み取り専用。project Aのbundle stateは参照できないため
+  #     文字列変数として持つ。project Aのdev targetは mode: development によりスキーマ名に
+  #     dev_<user>_ が自動付与されるため、同じ命名規則を dev target 側で再現している。
+  #     実際にproject Aが作ったスキーマ名と一致するか、着手時に必ず
+  #     `databricks schemas list workspace` 等で確認すること） ---
+  upstream_schema:
+    description: プロジェクトAがGold/Indexを配置したスキーマ名（読み取り専用の外部依存）
+    default: rag_dev
+  # 完全修飾名は catalog + upstream_schema + 固定のオブジェクト名（プロジェクトAのREADME記載の
+  # 命名規約: gold_document_chunks_for_search / rag_document_chunks_index）から組み立てる。
+  # 変数を分けて二重管理すると catalog/upstream_schema とズレる可能性があるため、
+  # コード側（src/rag_agent/config.py）で常に catalog + "." + upstream_schema + "." + <固定名> の形で導出する。
+
+  # --- プロジェクトB自身のリソース ---
+  schema:
+    description: プロジェクトB自身のUC Functions・評価データセットを配置するスキーマ名
+    default: rag_agent_dev
+  warehouse_id:
+    description: UC Functions適用・評価ジョブが使用するSQLウェアハウスID
+    default: ""
+  llm_endpoint:
+    description: >-
+      Agentが使うFMAPIのServing Endpoint名。2026-07-24時点でこのワークスペースの
+      databricks-claude-sonnet-5 / databricks-claude-opus-4-8 は両方とも実際に呼び出すと
+      `PERMISSION_DENIED: The endpoint is temporarily disabled due to a Databricks-set
+      rate limit of 0.` になることを実機確認済み（README「事前調査で分かったこと」参照）。
+      実際に200 OKで応答したdatabricks-meta-llama-3-3-70b-instructをデフォルトにしている。
+      ワークスペースによって使えるモデルは変わるため、`databricks serving-endpoints list`
+      で確認の上、必要なら --var で上書きすること。
+    default: databricks-meta-llama-3-3-70b-instruct
+  agent_model_name:
+    description: Unity Catalogに登録するAgentモデル名（<catalog>.<schema>.<agent_model_name>）
+    default: rag_agent
+
+include:
+  - resources/*.yml
+
+targets:
+  dev:
+    mode: development
+    default: true
+    workspace:
+      host: https://dbc-a2d384f2-d156.cloud.databricks.com
+      # profile を固定しない理由は README「Databricks CLI のインストール・認証設定」参照
+      # （project Aと同じ理由: CI/CDはサービスプリンシパルの環境変数認証を使うため）
+    variables:
+      schema: rag_agent_dev
+      upstream_schema: dev_${workspace.current_user.short_name}_rag_dev
+
+  prod:
+    mode: production
+    workspace:
+      host: https://dbc-a2d384f2-d156.cloud.databricks.com
+    variables:
+      schema: rag_agent
+      upstream_schema: rag
+    run_as:
+      user_name: ${workspace.current_user.userName}

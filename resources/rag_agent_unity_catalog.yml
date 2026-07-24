@@ -1,0 +1,12 @@
+# プロジェクトB自身のスキーマ。既存カタログ workspace 配下に作成する（Free Editionでは
+# CREATE CATALOG に明示的な storage location が必要でUIからしか作れないため、新規カタログは
+# 作らない。project Aのdatabricks.yml内コメントと同じ制約）。
+# UC Functions（認可ロジック）・評価データセットテーブルをこのスキーマに置く。
+# プロジェクトAのスキーマ（gold_document_chunks_for_search / rag_document_chunks_index が
+# あるスキーマ）には一切書き込まない。
+resources:
+  schemas:
+    rag_agent_schema:
+      catalog_name: ${var.catalog}
+      name: ${var.schema}
+      comment: "dab_rag_agent: UC Functions（認可ロジック）・評価データセットを配置するスキーマ"
