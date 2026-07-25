@@ -75,7 +75,12 @@ def main() -> None:
     index_fullname = f"{args.catalog}.{args.upstream_schema}.rag_document_chunks_index"
     clearance_fn_fullname = f"{args.catalog}.{args.schema}.get_user_clearance_level"
 
-    # 項目6（MLflow Prompt Registry）: システムプロンプトをUCに版管理登録する。
+    # 項目6 / STEP08（MLflow Prompt Registry）: システムプロンプトをUCに版管理登録し、
+    # `production` エイリアスを新しいバージョンへ向ける。
+    # ★登録・公開フローの順序保証: 必ず log_model / register_model / agents.deploy() より
+    # 前に実行する。register_default_prompt() が失敗した場合は RuntimeError を送出し、
+    # ここで deploy.py 全体を停止させる（プロンプトが未登録・エイリアス未設定のまま
+    # Agentだけがデプロイされる状態を防ぐため）。
     # deploy.py は models-from-code の特殊ローダーを経由しない通常のスクリプトなので、
     # ここでの `rag_agent` パッケージimportはagent.py側の問題（agent.py冒頭のコメント参照）の
     # 影響を受けない。

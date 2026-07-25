@@ -459,6 +459,112 @@ traces.groupby("request_metadata.llm_endpoint")["assessments.correctness"].mean(
 `RagAgent.predict()`をそのまま呼ぶため、Agent Evaluation実行時に生成されるTraceにも
 同じtags/metadataが自動的に付与される（評価専用の別実装を用意する必要がない）。
 
+## Prompt Registryを主系にした運用（フォールバック方針）
+
+`agent.py`の`_load_system_prompt()`は**MLflow Prompt Registryを主系（プライマリのソース）
+として使い続ける**設計にしている。読み込みに失敗した場合のみ、コード埋め込みの
+デフォルトプロンプト（`_DEFAULT_SYSTEM_PROMPT`）へ安全にフォールバックするが、
+**サイレントに握りつぶすことはせず、必ず理由付きで`WARNING`ログを出す**:
+
+- **読み込み時に例外が発生した場合**（権限不足・スキーマ不存在・ネットワークエラー等）:
+  `Prompt Registry (...) の読み込みで例外が発生したため、...フォールバックします。...
+  元のエラー: <実際の例外内容>` という警告を出す。
+- **`production`エイリアスが未設定/プロンプト自体が未登録の場合**（`load_prompt`が
+  `allow_missing=True`で`None`を返すケース）: `Prompt Registry (...) が見つかりませんでした
+  （未登録、またはproductionエイリアスが設定されていません）。...` という警告を出す。
+
+どちらの場合も`prompt_version`は既存通り`"default"`を返す（Trace metadataの意味を変更しない）。
+実際にログが出ることをローカルで確認済み（存在しないスキーマを指定して意図的に例外を
+発生させ、`WARNING:rag_agent.agent:Prompt Registry (...) の読み込みで例外が発生した
+ため...元のエラー: RestException("SCHEMA_DOES_NOT_EXIST: ...")`が出力されることを確認、
+正常系では同じ警告が出ないことも確認済み）。
+
+判定ロジックの純粋な部分（Registry読み込み結果 → 実際に使うtemplate/versionへのマッピング）は
+`src/rag_agent/prompts.py`の`resolve_prompt()`として切り出し、`tests/unit/test_prompts.py`で
+単体テストしている。`agent.py`側は自己完結の制約（本ファイル冒頭のコメント参照）のため
+このロジックを import せず複製しているが、両者は同じ判定基準を持つ
+（ロジックを変更する場合は両方を同時に更新すること）。
+
+デプロイ時の登録・公開フロー（`deploy.py`）は、`register_default_prompt()`
+（`register_prompt` → `set_prompt_alias(alias="production")`）を**必ず`log_model`/
+`register_model`/`agents.deploy()`より前に実行する**。失敗した場合は原因を含む
+`RuntimeError`を送出してジョブ全体を止める（プロンプトが未登録のままAgentだけが
+デプロイされる状態を防ぐ）。
+
+## Databricks UI で必要な手動設定
+
+Prompt Registryを主系として正しく機能させるために、Databricksワークスペースの UI 上で
+確認・設定が必要な項目をチェックリストとしてまとめる。**環境によってメニュー名が
+多少異なっていても（例: 「Catalog」が「Catalog Explorer」と表記されている等）、
+同等の操作を行えばよい。**
+
+1. **Catalog Explorer で対象スキーマを開く**
+   左サイドバー「Catalog」（環境により「Catalog Explorer」）を開き、
+   `workspace` カタログ（`variables.catalog`のデフォルト値）配下の、
+   プロジェクトB自身のスキーマ（dev targetでは`dev_<user>_rag_agent_dev`、
+   prod targetでは`rag_agent`。実際の値は`databricks bundle summary -t <target>`や
+   `databricks schemas list workspace`で確認できる）を開く。
+
+2. **`rag_agent_system_prompt` が存在することを確認する**
+   スキーマ配下の一覧（Tables/Volumes/Models等と並ぶ項目、環境により
+   「Prompts」という専用タブがある場合もある）に`rag_agent_system_prompt`が
+   表示されていることを確認する。表示されない場合は、
+   `databricks bundle run rag_agent_deploy_job -t <target>`をまだ実行していないか、
+   `register_default_prompt()`が失敗している可能性がある（デプロイジョブのログで
+   `RuntimeError: Prompt Registryへの登録に失敗しました`が出ていないか確認する）。
+
+3. **`production` エイリアスが設定されていることを確認する**
+   `rag_agent_system_prompt`を開き、Versions/Aliases相当のタブで、
+   いずれかのバージョンに`production`エイリアスが付与されていることを確認する。
+   付与されていない場合、`agent.py`は常にコード埋め込みのデフォルトプロンプトに
+   フォールバックする（動作は継続するが、Registry側のプロンプト改訂が反映されない）。
+
+4. **Agent Serving Endpointのサービスプリンシパルに読み取り権限を付与する**
+   `rag_agent_system_prompt`の Permissions タブを開き、`agents.deploy()`が
+   このエンドポイント用に発行したサービスプリンシパルに対して、読み取りに必要な権限
+   （UC上のRegistered Model同様の権限モデルが使われる想定。環境によって
+   `EXECUTE`/`USE`等、表示される権限名は異なりうる）を付与する。
+   サービスプリンシパルの識別子は、対象エンドポイントのUI（Serving > 対象endpoint >
+   詳細情報）または`databricks serving-endpoints get <endpoint名>`のレスポンスから
+   確認できる。
+
+   **★実機で確認した重要な制約**: 本ワークスペース（Free Edition）で
+   Unity Catalogの権限管理API（`GET /api/2.1/unity-catalog/permissions/model/...`）を
+   実際に呼び出したところ、`{"error_code":"INVALID_STATE","message":"MODEL is not
+   enabled"}`というエラーが返ることを確認した。これは「対象オブジェクトが存在しない」
+   ではなく、**Free EditionのメタストアではUC上のModel/Prompt securableに対する
+   きめ細かい権限管理機能自体が有効化されていない**ことを示している
+   （`SHOW GRANTS ON MODEL ...`/`GRANT EXECUTE ON MODEL ...`のようなSQL構文も
+   `PARSE_SYNTAX_ERROR`になり使えないことも確認済み）。そのため、**Free Edition環境では
+   この手順4を実行しても権限を付与できない可能性がある**。その場合、
+   `agent.py`はフォールバック（コード埋め込みのデフォルトプロンプトを使用）で
+   安全に動作し続けるため機能面での実害はないが、Prompt Registry経由のプロンプト
+   改訂がデプロイ済みエンドポイントに反映されない状態が続く点は運用上の既知の制約として
+   受け入れる必要がある。Free Edition以外のワークスペース（Standard/Premiumプラン等）
+   では、この機能制限が無く手順4が実行できる可能性がある（未検証）。
+
+5. **権限付与後の再デプロイについて**
+   手順4で新たに権限を付与した場合、既にデプロイ済みのAgent Serving Endpointは
+   **再起動しなくても次回リクエストから新しい権限を使って読み込みを再試行する**
+   （`agent.py`はリクエストのたびに`_load_system_prompt()`を呼び直す設計であり、
+   権限やRegistryの状態をキャッシュしていないため）。ただし、直前のリクエストで
+   フォールバックが発生し「読み込みに失敗した」というログが既に出ている場合、
+   問題の切り分けのために`databricks bundle run rag_agent_deploy_job -t <target>`で
+   再デプロイし、新しいTraceで`prompt_version`が`"default"`以外になっているかを
+   確認することを推奨する。
+
+6. **`security-admins` / `dept-*` アカウントグループの前提を確認する**
+   本READMEの「事前調査で分かったこと」「ABAC判定ロジック」セクションの通り、
+   これらのグループはPrompt Registry権限とは別に、ABACフィルタ（`department`/
+   `classification`の閲覧範囲）の判定に使われる。Account Console（またはアカウント
+   管理者権限を持つユーザーが開ける管理コンソール）の「User management > Groups」で
+   `security-admins`・`dept-hr`・`dept-finance`・`dept-engineering`が存在するかを
+   確認し、存在しない場合はUIから作成するか、少なくとも「未作成のままだと
+   `IS_ACCOUNT_GROUP_MEMBER`は常にfalseを返し、非管理者ユーザーは
+   `department='general'`のチャンクしか閲覧できない」という前提を理解した上で
+   運用すること（プロジェクトAの前提と同じ。作成自体は本READMEの対象外の
+   アカウント管理操作のため、必要な場合は別途実施する）。
+
 ## 項目7: Agent Evaluation
 
 `eval/eval_dataset_schema.sql` が `workspace.dev_ultia0602_rag_agent_dev.eval_dataset` に
@@ -537,10 +643,16 @@ ABACフィルタが評価対象の全ケース（正例・負例の両方）で�
   現状ほぼ全ユーザーが`department='general'`のチャンクしか閲覧できない（項目2・項目7参照）。
   実運用では事前にこれらのグループを作成しておくこと（プロジェクトAのREADMEと同じ前提）。
 - **デプロイ済みAgent Serving EndpointからのPrompt Registry読み取りが`default`に
-  フォールバックする**（STEP08参照）。`mlflow.models.resources`にPrompt用の権限自動付与
-  クラスが存在しないため、サービスプリンシパルにPrompt Registryオブジェクトへの読み取り
-  権限が自動付与されていないと推測される。プロンプトの改訂をデプロイ済みエンドポイントに
-  確実に反映したい場合は、サービスプリンシパルへの手動権限付与を検討すること。
+  フォールバックする**（「Databricks UI で必要な手動設定」参照）。`mlflow.models.resources`に
+  Prompt用の権限自動付与クラスが存在しないため、サービスプリンシパルにPrompt Registry
+  オブジェクトへの読み取り権限が自動付与されない。さらに実機で
+  `GET /api/2.1/unity-catalog/permissions/model/...`を呼んだところ
+  `"MODEL is not enabled"`が返ることを確認しており、**Free Editionのメタストアでは
+  Model/Prompt securableのきめ細かい権限管理機能自体が無効化されている**可能性が高い。
+  この場合、UI/APIどちらからも権限付与ができないため、フォールバック（コード埋め込みの
+  デフォルトプロンプト使用）が事実上の既定動作になる。機能面での実害はない
+  （`agent.py`は例外を握りつぶさず`WARNING`ログを出した上で安全にフォールバックする）が、
+  Prompt Registry経由の改訂が反映されない点は運用上の制約として認識しておくこと。
 
 ## セットアップ手順
 

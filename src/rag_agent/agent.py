@@ -49,6 +49,7 @@ inputSchema は `query` 文字列のみを受け付け、`filters` を渡す手�
 from __future__ import annotations
 
 import json
+import logging
 import os
 
 import mlflow
@@ -61,6 +62,8 @@ from mlflow.types.responses import (
     ResponsesAgentResponse,
     ResponsesAgentStreamEvent,
 )
+
+_logger = logging.getLogger(__name__)
 
 mlflow.langchain.autolog()
 
@@ -281,6 +284,7 @@ def _search_chunks(
 # --- prompt（元 prompts.py と同内容。MLflow Prompt Registryからの読み込みをまず試み、
 #     未登録の場合はデフォルトにフォールバックする） --------------------------------------
 _PROMPT_NAME = "rag_agent_system_prompt"
+_PROMPT_ALIAS = "production"  # prompts.py の PROMPT_ALIAS と同じ値に保つこと
 
 _DEFAULT_SYSTEM_PROMPT = """あなたはAcme Analyticsの社内向けRAGアシスタントです。
 以下の制約を必ず守って回答してください。
@@ -293,25 +297,57 @@ _DEFAULT_SYSTEM_PROMPT = """あなたはAcme Analyticsの社内向けRAGアシ�
 
 
 def _load_system_prompt() -> tuple[str, str]:
-    """(system_prompt_template, prompt_version) を返す。
+    """(system_prompt_template, prompt_version) を返す。MLflow Prompt Registryを主系とし、
+    読み込みに失敗した場合のみコード埋め込みのデフォルトプロンプトへフォールバックする。
 
     ★実機での発見: UC登録プロンプトは version を省略すると load_prompt が常に None を
     返す（「最新版」に自動解決されない）。`prompts:/<name>@production` というエイリアスURIで
     解決する必要がある（prompts.py の register_default_prompt が production エイリアスを
     更新する）。
 
-    戻り値の version は Trace metadata（prompt_version）にそのまま使う。Registry未登録の
-    場合は "default"（コード埋め込みのフォールバック文字列を使っていることが分かる値）にする。
+    戻り値の version は Trace metadata（prompt_version）にそのまま使う。Registry未登録・
+    読み込み失敗の場合は "default"（コード埋め込みのフォールバック文字列を使っていることが
+    分かる値）にする。この意味は変更しない（既存のTrace metadata/評価結果との互換性のため）。
+
+    ★フォールバック方針: サイレントに握りつぶさない。Registry読み込みに失敗した場合は
+    必ず`_logger.warning`でその理由を明示する。デプロイ済みAgent Serving Endpointの
+    サービスプリンシパルにPrompt Registryオブジェクトへの読み取り権限が付与されていない
+    ケースが主な原因として実機で確認済み（README「Databricks UIで必要な手動設定」参照）。
+    このロジックは `prompts.resolve_prompt()` と同じ判定基準（README「Prompt Registryを
+    主系にした運用」参照）。agent.pyの自己完結制約（本ファイル冒頭のコメント参照）のため
+    importはせず複製している。ロジックを変更する場合は両方を同時に更新すること。
     """
+    prompt_uc_name = f"{_catalog()}.{_own_schema()}.{_PROMPT_NAME}"
+    prompt_uri = f"prompts:/{prompt_uc_name}@{_PROMPT_ALIAS}"
+
     try:
         mlflow.set_registry_uri("databricks-uc")
-        prompt_uc_name = f"{_catalog()}.{_own_schema()}.{_PROMPT_NAME}"
-        prompt_version = mlflow.genai.load_prompt(f"prompts:/{prompt_uc_name}@production", allow_missing=True)
-        if prompt_version is not None:
-            return prompt_version.template, str(prompt_version.version)
-    except Exception:
-        pass
-    return _DEFAULT_SYSTEM_PROMPT, "default"
+        prompt_version = mlflow.genai.load_prompt(prompt_uri, allow_missing=True)
+    except Exception as e:
+        _logger.warning(
+            "Prompt Registry (%s) の読み込みで例外が発生したため、コード埋め込みの"
+            "デフォルトプロンプトにフォールバックします。権限不足（Agent Serving "
+            "Endpointのサービスプリンシパルへの読み取り権限未付与）が主な原因として"
+            "考えられます。README「Databricks UIで必要な手動設定」を参照してください。"
+            "元のエラー: %r",
+            prompt_uri,
+            e,
+        )
+        return _DEFAULT_SYSTEM_PROMPT, "default"
+
+    if prompt_version is None:
+        _logger.warning(
+            "Prompt Registry (%s) が見つかりませんでした（未登録、または%sエイリアスが"
+            "設定されていません）。コード埋め込みのデフォルトプロンプトにフォールバック"
+            "します。`databricks bundle run rag_agent_deploy_job` を実行して"
+            "register_default_prompt() で登録するか、README「Databricks UIで必要な"
+            "手動設定」の手順を確認してください。",
+            prompt_uri,
+            _PROMPT_ALIAS,
+        )
+        return _DEFAULT_SYSTEM_PROMPT, "default"
+
+    return prompt_version.template, str(prompt_version.version)
 
 
 # --- agent本体 -------------------------------------------------------------------
