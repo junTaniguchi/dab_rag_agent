@@ -44,6 +44,18 @@ variables:
   agent_model_name:
     description: Unity Catalogに登録するAgentモデル名（<catalog>.<schema>.<agent_model_name>）
     default: rag_agent
+  environment:
+    description: >-
+      MLflow Trace tags の environment 値（agent.py の _build_trace_tags 参照）。
+      target別に dev/prod を自動設定する（下記 targets.*.variables 参照）。
+    default: dev
+  pipeline_version:
+    description: >-
+      MLflow Trace metadata の pipeline_version 値（agent.py の _build_trace_metadata 参照）。
+      Agent構成（プロンプト・チャンキング・埋め込み等の組み合わせ）のリリース単位を表す
+      任意の識別子。モデル/プロンプトの大きな改訂を行うタイミングで手動でインクリメントする
+      運用を想定している。
+    default: v1
 
 include:
   - resources/*.yml
@@ -59,6 +71,7 @@ targets:
     variables:
       schema: rag_agent_dev
       upstream_schema: dev_${workspace.current_user.short_name}_rag_dev
+      environment: dev
 
   prod:
     mode: production
@@ -67,5 +80,6 @@ targets:
     variables:
       schema: rag_agent
       upstream_schema: rag
+      environment: prod
     run_as:
       user_name: ${workspace.current_user.userName}

@@ -104,6 +104,74 @@ def _llm_endpoint() -> str:
     return value
 
 
+# --- trace tags/metadata用の設定値 ---------------------------------------------------
+# MLflow 3 Tracing の Tags（可変・検索/フィルタ用）と Metadata（不変・実験再現性用）を
+# 組み立てるための設定値。責務分離の方針:
+#   - Tags: 同一モデルバージョンのまま値が変わりうるもの（環境、呼び出し元の属性、
+#     リクエストの性質等）。MLflow UI/APIから後で更新することも想定される。
+#   - Metadata: そのTraceを生成したAgent構成のスナップショットであり、ログ後に変更しない
+#     もの（モデル/プロンプト/チャンキング/埋め込み/LLMのバージョン情報）。
+#     Agent Evaluationやダッシュボードでの「バージョン別品質比較」はこのMetadataの値で
+#     group byする前提。
+# アプリケーション名はこのリポジトリ固有の値のため環境変数化していない。
+_APPLICATION_NAME = "dab_rag_agent"
+
+# チャンキング・埋め込みはプロジェクトAが所有するAI Search Indexの実際の構成を表す値。
+# 2026-07時点で実機確認した値をデフォルトにしている
+# （`databricks vector-search-indexes get-index` で embedding_source_columns[].
+# embedding_model_endpoint_name=databricks-gte-large-en を確認、
+# README「事前調査で分かったこと」参照: chunk_methodはfixed_overlapのみ実データが存在）。
+# プロジェクトAの構成が変わった場合に追従できるよう環境変数で上書き可能にしている。
+_DEFAULT_CHUNKING_METHOD = "fixed_overlap"
+_DEFAULT_EMBEDDING_MODEL = "databricks-gte-large-en"
+_DEFAULT_RERANKER = "none"  # query_type=HYBRIDのみでrerankerは未設定（_search_chunks参照）
+_RETRIEVAL_TYPE = "hybrid"  # _search_chunksがquery_type="HYBRID"を固定使用しているため定数
+RETRIEVER_TOP_K = 5
+
+
+def _environment() -> str:
+    return os.environ.get("RAG_ENVIRONMENT", "dev")
+
+
+def _use_case() -> str:
+    return os.environ.get("RAG_USE_CASE", "internal_knowledge_search")
+
+
+def _agent_name() -> str:
+    return os.environ.get("RAG_AGENT_NAME", "rag_agent")
+
+
+def _evaluation_enabled() -> str:
+    return os.environ.get("RAG_EVALUATION_ENABLED", "true")
+
+
+def _model_version() -> str:
+    # deploy.py が mlflow.register_model() の戻り値（registered.version）を
+    # agents.deploy() の environment_vars 経由で注入する。ローカル実行・deploy前は
+    # "unknown" にフォールバックする。
+    return os.environ.get("RAG_MODEL_VERSION", "unknown")
+
+
+def _pipeline_version() -> str:
+    return os.environ.get("RAG_PIPELINE_VERSION", "v1")
+
+
+def _chunking_method() -> str:
+    return os.environ.get("RAG_CHUNKING_METHOD", _DEFAULT_CHUNKING_METHOD)
+
+
+def _chunking_version() -> str:
+    return os.environ.get("RAG_CHUNKING_VERSION", "v1")
+
+
+def _embedding_model() -> str:
+    return os.environ.get("RAG_EMBEDDING_MODEL", _DEFAULT_EMBEDDING_MODEL)
+
+
+def _reranker() -> str:
+    return os.environ.get("RAG_RERANKER", _DEFAULT_RERANKER)
+
+
 # --- filters（元 filters.py と同内容。判定基準はプロジェクトAの
 #     governance/abac_policies.sql が実際に作成した classification_department_visible の
 #     本体を実機確認して揃えたもの。restrictedのみis_admin限定、departmentはgeneral以外は
@@ -162,8 +230,17 @@ _SEARCH_COLUMNS = [
 
 
 @mlflow.trace(span_type=SpanType.RETRIEVER, name="rag_document_chunks_index")
-def _search_chunks(query: str, num_results: int, client: WorkspaceClient) -> list[Document]:
-    is_admin, visible_departments = _get_user_clearance(client)
+def _search_chunks(
+    query: str,
+    num_results: int,
+    client: WorkspaceClient,
+    is_admin: bool,
+    visible_departments: list[str],
+) -> list[Document]:
+    """AI Search Indexを検索する。呼び出しユーザーの権限判定（is_admin/visible_departments）は
+    Agent側（predict/predict_stream）で一度だけ解決し、ここには結果を渡すだけにしている
+    （Trace tags/metadataの一括設定と同じ判定結果を再利用し、UC Functionの二重呼び出しを避ける）。
+    """
     filters = _build_search_filters(is_admin, visible_departments)
 
     kwargs = dict(
@@ -215,20 +292,26 @@ _DEFAULT_SYSTEM_PROMPT = """あなたはAcme Analyticsの社内向けRAGアシ�
 """
 
 
-def _load_system_prompt() -> str:
-    # ★実機での発見: UC登録プロンプトは version を省略すると load_prompt が常に None を
-    # 返す（「最新版」に自動解決されない）。`prompts:/<name>@production` というエイリアスURIで
-    # 解決する必要がある（prompts.py の register_default_prompt が production エイリアスを
-    # 更新する）。
+def _load_system_prompt() -> tuple[str, str]:
+    """(system_prompt_template, prompt_version) を返す。
+
+    ★実機での発見: UC登録プロンプトは version を省略すると load_prompt が常に None を
+    返す（「最新版」に自動解決されない）。`prompts:/<name>@production` というエイリアスURIで
+    解決する必要がある（prompts.py の register_default_prompt が production エイリアスを
+    更新する）。
+
+    戻り値の version は Trace metadata（prompt_version）にそのまま使う。Registry未登録の
+    場合は "default"（コード埋め込みのフォールバック文字列を使っていることが分かる値）にする。
+    """
     try:
         mlflow.set_registry_uri("databricks-uc")
         prompt_uc_name = f"{_catalog()}.{_own_schema()}.{_PROMPT_NAME}"
         prompt_version = mlflow.genai.load_prompt(f"prompts:/{prompt_uc_name}@production", allow_missing=True)
         if prompt_version is not None:
-            return prompt_version.template
+            return prompt_version.template, str(prompt_version.version)
     except Exception:
         pass
-    return _DEFAULT_SYSTEM_PROMPT
+    return _DEFAULT_SYSTEM_PROMPT, "default"
 
 
 # --- agent本体 -------------------------------------------------------------------
@@ -244,15 +327,60 @@ def _format_context(documents: list[Document]) -> str:
     return "\n\n---\n\n".join(parts)
 
 
-def _build_messages(question: str, documents: list[Document]) -> list[dict]:
+def _build_messages(question: str, documents: list[Document], system_prompt: str) -> list[dict]:
     context = _format_context(documents)
     return [
-        {"role": "system", "content": _load_system_prompt()},
+        {"role": "system", "content": system_prompt},
         {
             "role": "user",
             "content": f"検索結果:\n{context}\n\n質問: {question}",
         },
     ]
+
+
+# --- MLflow 3 Trace Tags / Metadata -------------------------------------------------
+# STEP08（MLflow 3 Tracing）の一部。Agent Evaluation・品質分析・ダッシュボード・将来の
+# System Tables分析で使えるよう、Traceにコンテキストを付与する。README「Trace Tags /
+# Metadata」セクションの一覧表と対応させてあるので、項目を追加・変更する場合は両方を
+# 更新すること。
+#
+# 設計方針（Databricks/MLflow 3のベストプラクティスに準拠）:
+#   - `mlflow.update_current_trace(tags=..., metadata=...)` を使う（非推奨API不使用）。
+#   - Tags: 可変・検索/フィルタ用途。MLflow UI/APIから後で更新されることも想定する値。
+#   - Metadata: そのTraceを生成したAgent構成の不変スナップショット。ログ後に変更しない。
+#   - `predict`/`predict_stream` の先頭で一度だけ呼び出し、`_search_chunks` 等の個々の
+#     ツール関数では重複してtags/metadataを設定しない（呼び出し元から必要な値を渡すだけ）。
+#   - dict[str, str] のみを受け付けるAPIのため、数値は必ず文字列化する。
+
+
+def _build_trace_tags(*, is_admin: bool, visible_departments: list[str], session_type: str) -> dict[str, str]:
+    departments_tag = ",".join(sorted(visible_departments)) if visible_departments else _GENERAL_DEPARTMENT
+    return {
+        "application": _APPLICATION_NAME,
+        "environment": _environment(),
+        "use_case": _use_case(),
+        "agent_name": _agent_name(),
+        "department": departments_tag,
+        "user_group": "admin" if is_admin else "standard_user",
+        "retrieval_type": _RETRIEVAL_TYPE,
+        "evaluation_enabled": _evaluation_enabled(),
+        "session_type": session_type,
+    }
+
+
+def _build_trace_metadata(*, prompt_version: str) -> dict[str, str]:
+    return {
+        "model_version": _model_version(),
+        "prompt_version": prompt_version,
+        "chunking_method": _chunking_method(),
+        "chunking_version": _chunking_version(),
+        "embedding_model": _embedding_model(),
+        "reranker": _reranker(),
+        "retriever_top_k": str(RETRIEVER_TOP_K),
+        "ai_search_index": _index_fullname(),
+        "llm_endpoint": _llm_endpoint(),
+        "pipeline_version": _pipeline_version(),
+    }
 
 
 class RagAgent(ResponsesAgent):
@@ -263,19 +391,48 @@ class RagAgent(ResponsesAgent):
     def _question(self, request: ResponsesAgentRequest) -> str:
         return request.input[-1].content
 
-    def predict(self, request: ResponsesAgentRequest) -> ResponsesAgentResponse:
+    def _prepare(self, request: ResponsesAgentRequest) -> tuple[str, list[Document], str]:
+        """Trace tags/metadataの一括設定 + Retriever呼び出し + メッセージ組み立てをまとめて行う。
+
+        predict/predict_streamの両方から呼ばれる共通処理。ユーザー権限判定
+        （get_user_clearance_level呼び出し）とプロンプトのバージョン解決は、ここで一度だけ
+        行った結果をtags/metadataとRetriever呼び出しの両方に使い回す（重複呼び出し防止）。
+        """
         question = self._question(request)
-        documents = _search_chunks(question, num_results=5, client=self._client)
-        messages = _build_messages(question, documents)
+        is_admin, visible_departments = _get_user_clearance(self._client)
+        session_type = "multi_turn" if len(request.input) > 1 else "single_turn"
+        system_prompt, prompt_version = _load_system_prompt()
+
+        # ★処理開始時に一括設定。以降のRetriever呼び出し（_search_chunks）では
+        # tags/metadataの重複設定を行わない。
+        mlflow.update_current_trace(
+            tags=_build_trace_tags(
+                is_admin=is_admin,
+                visible_departments=visible_departments,
+                session_type=session_type,
+            ),
+            metadata=_build_trace_metadata(prompt_version=prompt_version),
+        )
+
+        documents = _search_chunks(
+            question,
+            num_results=RETRIEVER_TOP_K,
+            client=self._client,
+            is_admin=is_admin,
+            visible_departments=visible_departments,
+        )
+        messages = _build_messages(question, documents, system_prompt)
+        return question, documents, messages
+
+    def predict(self, request: ResponsesAgentRequest) -> ResponsesAgentResponse:
+        _question, _documents, messages = self._prepare(request)
         answer = self.llm.invoke(messages)
         return ResponsesAgentResponse(
             output=[self.create_text_output_item(text=answer.content, id="answer")]
         )
 
     def predict_stream(self, request: ResponsesAgentRequest):
-        question = self._question(request)
-        documents = _search_chunks(question, num_results=5, client=self._client)
-        messages = _build_messages(question, documents)
+        _question, _documents, messages = self._prepare(request)
         for chunk in self.llm.stream(messages):
             if chunk.content:
                 yield ResponsesAgentStreamEvent(

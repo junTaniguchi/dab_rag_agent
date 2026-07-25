@@ -34,6 +34,10 @@ def main() -> None:
     parser.add_argument("--warehouse_id", required=True)
     parser.add_argument("--llm_endpoint", required=True)
     parser.add_argument("--agent_model_name", default="rag_agent")
+    # MLflow Trace tags/metadata（agent.py の _build_trace_tags / _build_trace_metadata 参照）に
+    # 埋め込む値。environment/pipeline_versionはdatabricks.ymlのtarget別変数から渡される。
+    parser.add_argument("--environment", default="dev")
+    parser.add_argument("--pipeline_version", default="v1")
     args = parser.parse_args()
 
     sys.path.insert(0, args.src_root)
@@ -56,6 +60,8 @@ def main() -> None:
     os.environ["RAG_SCHEMA"] = args.schema
     os.environ["RAG_WAREHOUSE_ID"] = args.warehouse_id
     os.environ["RAG_LLM_ENDPOINT"] = args.llm_endpoint
+    os.environ["RAG_ENVIRONMENT"] = args.environment
+    os.environ["RAG_PIPELINE_VERSION"] = args.pipeline_version
 
     mlflow.set_registry_uri("databricks-uc")
     # spark_python_task（notebookではない素のJobタスク）にはデフォルトのMLflow experimentが
@@ -119,6 +125,14 @@ def main() -> None:
                 "RAG_SCHEMA": args.schema,
                 "RAG_WAREHOUSE_ID": args.warehouse_id,
                 "RAG_LLM_ENDPOINT": args.llm_endpoint,
+                "RAG_ENVIRONMENT": args.environment,
+                "RAG_PIPELINE_VERSION": args.pipeline_version,
+                "RAG_AGENT_NAME": args.agent_model_name,
+                # Trace metadata の model_version（agent.py の _model_version 参照）。
+                # register_model の戻り値をそのままデプロイ済みエンドポイントへ注入することで、
+                # そのエンドポイントが生成するTraceを常に正しいUCモデルバージョンで
+                # group byできるようにする。
+                "RAG_MODEL_VERSION": str(registered.version),
             },
             scale_to_zero=True,
         )

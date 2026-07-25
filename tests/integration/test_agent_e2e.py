@@ -51,3 +51,57 @@ def test_agent_refuses_restricted_question_for_non_admin_caller():
     response = AGENT.predict(request)
     text = response.output[0].content[0]["text"]
     assert "見つかりませんでした" in text
+
+
+@pytest.mark.skipif(not _has_env(), reason="RAG_* environment variables not set")
+def test_trace_has_expected_tags_and_metadata():
+    """STEP08（MLflow 3 Tracing: Trace Tags / Metadata）が実際にTraceへ反映されることを検証する。
+
+    README「STEP08: MLflow 3 Tracing」の一覧表と対応する項目をここで固定する。
+    """
+    import mlflow
+    from mlflow.types.responses import ResponsesAgentRequest
+
+    from rag_agent.agent import AGENT
+
+    request = ResponsesAgentRequest(input=[{"role": "user", "content": "サポート窓口を教えてください"}])
+    AGENT.predict(request)
+
+    trace_id = mlflow.get_last_active_trace_id()
+    assert trace_id is not None
+    # Trace のエクスポートは非同期のため、flush=True で書き込み完了を待ってから取得する
+    # （実機で flush なしだと "span data is corrupted" という誤解を招く警告と共に
+    # None が返ることを確認済み）。
+    trace = mlflow.get_trace(trace_id, flush=True)
+
+    expected_tag_keys = {
+        "application",
+        "environment",
+        "use_case",
+        "agent_name",
+        "department",
+        "user_group",
+        "retrieval_type",
+        "evaluation_enabled",
+        "session_type",
+    }
+    assert expected_tag_keys.issubset(trace.info.tags.keys())
+    assert trace.info.tags["application"] == "dab_rag_agent"
+    assert trace.info.tags["session_type"] == "single_turn"
+
+    expected_metadata_keys = {
+        "model_version",
+        "prompt_version",
+        "chunking_method",
+        "chunking_version",
+        "embedding_model",
+        "reranker",
+        "retriever_top_k",
+        "ai_search_index",
+        "llm_endpoint",
+        "pipeline_version",
+    }
+    metadata = trace.info.trace_metadata or {}
+    assert expected_metadata_keys.issubset(metadata.keys())
+    assert metadata["retriever_top_k"] == "5"
+    assert metadata["llm_endpoint"] == os.environ["RAG_LLM_ENDPOINT"]

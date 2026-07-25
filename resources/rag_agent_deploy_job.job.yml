@@ -38,6 +38,10 @@ resources:
               - ${var.llm_endpoint}
               - "--agent_model_name"
               - ${var.agent_model_name}
+              - "--environment"
+              - ${var.environment}
+              - "--pipeline_version"
+              - ${var.pipeline_version}
           environment_key: default
 
         - task_key: configure_ai_gateway

@@ -331,6 +331,134 @@ ABACが評価される**。これは意図した設計ではなく、OBOが正�
   というエイリアスURI形式で読むように実装している。この修正の前後でどちらも実機確認済み
   （修正前は`agent.py`が常にフォールバックのデフォルト文字列を使っていた）。
 
+## STEP08: MLflow 3 Tracing（Trace Tags / Metadata）
+
+Agent Evaluation・品質分析・ダッシュボード・将来のSystem Tables分析で使えるよう、
+Traceに十分なコンテキストを付与する設計を追加した。実装は`src/rag_agent/agent.py`の
+`RagAgent._prepare()`（`predict`/`predict_stream`の共通処理）に集約している。
+
+### 全体アーキテクチャ（Traceへのタグ付けの位置づけ）
+
+```
+リクエスト受信（predict / predict_stream）
+  │
+  ├─ 1. _get_user_clearance()   … UC Functionを1回だけ呼び、is_admin/visible_departmentsを解決
+  ├─ 2. _load_system_prompt()    … Prompt Registryから最新版テンプレート+versionを解決
+  ├─ 3. mlflow.update_current_trace(tags=..., metadata=...)
+  │      └─ ここで1./2.の結果とデプロイ時に注入された環境変数（RAG_MODEL_VERSION等）を
+  │         まとめてTraceへ一括設定する（★処理開始時の一括設定。Tool側では重複設定しない）
+  ├─ 4. _search_chunks(..., is_admin, visible_departments)  … RETRIEVERスパン。1.の結果を再利用
+  ├─ 5. _build_messages(...)     … 2.で取得済みのテンプレートを再利用
+  └─ 6. LLM呼び出し（ChatDatabricks.invoke / .stream）
+```
+
+「Tool（Retriever）側では重複設定しない」を徹底するため、`_get_user_clearance`と
+`_load_system_prompt`の呼び出し結果はAgent側（`_prepare`）で一度だけ計算し、
+tags/metadataの組み立てと`_search_chunks`への引数渡しの両方に使い回している
+（UC Functionの二重呼び出し・Prompt Registryの二重読み込みを避ける設計）。
+
+### Tags / Metadata 一覧
+
+| Category | Key | 型 | Purpose |
+|---|---|---|---|
+| Tag | `application` | string | アプリケーション識別（固定値 `dab_rag_agent`） |
+| Tag | `environment` | string | `dev` / `prod`（`databricks.yml`のtarget別変数から注入） |
+| Tag | `use_case` | string | 利用用途（既定 `internal_knowledge_search`） |
+| Tag | `agent_name` | string | Agentの識別名（既定 `rag_agent`） |
+| Tag | `department` | string | 呼び出しユーザーが閲覧可能なdepartmentのカンマ区切り一覧（ABAC判定結果） |
+| Tag | `user_group` | string | `admin` / `standard_user`（`get_user_clearance_level()`のis_admin判定結果） |
+| Tag | `retrieval_type` | string | Retrieverの検索方式（現状は`hybrid`固定。`_search_chunks`のquery_type設定と対応） |
+| Tag | `evaluation_enabled` | string | このデプロイでAgent Evaluationの対象にする想定か（既定 `true`） |
+| Tag | `session_type` | string | `single_turn` / `multi_turn`（`request.input`の長さから判定） |
+| Metadata | `model_version` | string | UC登録モデル`workspace.<schema>.rag_agent`のバージョン（`deploy.py`が`register_model`の戻り値を注入） |
+| Metadata | `prompt_version` | string | Prompt Registryから解決したシステムプロンプトのバージョン（未登録時は`"default"`） |
+| Metadata | `chunking_method` | string | 検索対象チャンクの生成手法（プロジェクトAの実際の構成 `fixed_overlap` が既定） |
+| Metadata | `chunking_version` | string | チャンキング戦略のバージョン識別子（既定 `v1`） |
+| Metadata | `embedding_model` | string | Indexの埋め込みモデル（プロジェクトAの実際の構成 `databricks-gte-large-en` が既定） |
+| Metadata | `reranker` | string | 使用しているreranker（現状未使用のため既定 `none`） |
+| Metadata | `retriever_top_k` | string | Retrieverの`num_results`（`RETRIEVER_TOP_K = 5`を文字列化） |
+| Metadata | `ai_search_index` | string | 検索対象Indexの完全修飾名 |
+| Metadata | `llm_endpoint` | string | 応答生成に使ったFMAPI Serving Endpoint名 |
+| Metadata | `pipeline_version` | string | Agent構成全体（プロンプト・チャンキング・埋め込み等の組み合わせ）のリリース識別子（既定 `v1`） |
+
+Tag/Metadataの責務分離: **Tagは同一モデルバージョンのまま値が変わりうるもの**
+（環境、呼び出し元の属性、リクエストの性質）で、MLflow UI/APIから後で更新されることも
+想定する。**Metadataはそのtraceを生成したAgent構成の不変スナップショット**で、
+ログ後に変更しない（`mlflow.update_current_trace`のdocstring通りの使い分け）。
+
+### 実装（MLflow 3の推奨API、非推奨API不使用）
+
+```python
+mlflow.update_current_trace(
+    tags=_build_trace_tags(
+        is_admin=is_admin,
+        visible_departments=visible_departments,
+        session_type=session_type,
+    ),
+    metadata=_build_trace_metadata(prompt_version=prompt_version),
+)
+```
+
+`mlflow.update_current_trace(tags: dict[str, str], metadata: dict[str, str])`はMLflow 3の
+現行推奨API（`mlflow==3.14.0`のシグネチャを実機確認済み）。`dict[str, str]`のみを受け付ける
+ため、`retriever_top_k`等の数値は文字列化している。`@mlflow.trace`でラップされた関数
+（`ResponsesAgent.predict`/`predict_stream`はMLflowが自動でラップする）の内部、または
+`with mlflow.start_span`のスコープ内でのみ呼び出せる。
+
+### 実機検証結果（2026-07-25、デプロイ済みAgent Serving Endpointへの実リクエストで確認）
+
+`databricks bundle run rag_agent_deploy_job -t dev`でモデルversion 8をデプロイし、実際に
+HTTPで呼び出した後、MLflow REST API（`GET /api/2.0/mlflow/traces`）で生成されたTraceを
+直接確認した。
+
+```
+tags:
+  agent_name=rag_agent, application=dab_rag_agent, department=general,
+  environment=dev, evaluation_enabled=true, retrieval_type=hybrid,
+  session_type=single_turn, use_case=internal_knowledge_search, user_group=standard_user
+
+request_metadata（抜粋）:
+  model_version=8, pipeline_version=v1, chunking_method=fixed_overlap,
+  chunking_version=v1, embedding_model=databricks-gte-large-en, reranker=none,
+  retriever_top_k=5, ai_search_index=workspace.dev_ultia0602_rag_dev.rag_document_chunks_index,
+  llm_endpoint=databricks-meta-llama-3-3-70b-instruct
+```
+
+`model_version=8`が実際にデプロイしたUCモデルのバージョンと一致していることを含め、
+全19項目（Tag 9個 + Metadata 10個）がデプロイ済みエンドポイントの実Traceに正しく
+反映されていることを確認済み。
+
+**★実機で判明した制約（prompt_versionのフォールバック）**: デプロイ済みエンドポイントの
+実Traceでは`prompt_version=default`（Prompt Registry未使用時のフォールバック値）になった。
+ローカル開発環境（`databricks bundle run`を実行したのと同じOAuthユーザー権限）では
+`prompt_version=9`のように実際のバージョンが正しく解決できていたため、**デプロイ済み
+Agent Serving Endpointのサービスプリンシパルには、Prompt Registryオブジェクトへの
+読み取り権限が自動付与されていない**と推測される。`mlflow.models.resources`には
+`DatabricksVectorSearchIndex`/`DatabricksFunction`/`DatabricksServingEndpoint`/
+`DatabricksSQLWarehouse`はあるが、**Prompt用の同等クラス（例:
+`DatabricksPrompt`）はmlflow==3.14.0時点では存在しない**ことをコード上でも確認済みで、
+`log_model(resources=[...])`によるサービスプリンシパルへの自動権限付与の対象外になっている
+と考えられる。`_load_system_prompt()`は例外を握りつぶしてデフォルト文字列に
+フォールバックする設計にしてあるため機能面での実害はないが、プロンプトを改訂しても
+デプロイ済みエンドポイントには反映されない状態になっている点は既知の制約として残す
+（回避策の検証は★検討（未実装）へ）。
+
+### 改善サイクルとの統合
+
+`prompt_version` / `chunking_version` / `embedding_model` / `llm_endpoint`をMetadataとして
+Traceに保存しているため、`mlflow.search_traces()`（または`GET /api/2.0/mlflow/traces`）で
+これらの値によるフィルタ・集計が可能になる。たとえば:
+
+```python
+traces = mlflow.search_traces(locations=[experiment_id], return_type="pandas")
+traces.groupby("request_metadata.llm_endpoint")["assessments.correctness"].mean()
+```
+
+のような形で、**バージョン別品質比較・Chunking比較・Prompt比較・Embedding比較**を
+将来ダッシュボード化できる構成になっている。`eval/run_evaluation.py`の`predict_fn`は
+`RagAgent.predict()`をそのまま呼ぶため、Agent Evaluation実行時に生成されるTraceにも
+同じtags/metadataが自動的に付与される（評価専用の別実装を用意する必要がない）。
+
 ## 項目7: Agent Evaluation
 
 `eval/eval_dataset_schema.sql` が `workspace.dev_ultia0602_rag_agent_dev.eval_dataset` に
@@ -408,6 +536,11 @@ ABACフィルタが評価対象の全ケース（正例・負例の両方）で�
 - **`security-admins`/`dept-*`アカウントグループが未作成**のため、本ワークスペースでは
   現状ほぼ全ユーザーが`department='general'`のチャンクしか閲覧できない（項目2・項目7参照）。
   実運用では事前にこれらのグループを作成しておくこと（プロジェクトAのREADMEと同じ前提）。
+- **デプロイ済みAgent Serving EndpointからのPrompt Registry読み取りが`default`に
+  フォールバックする**（STEP08参照）。`mlflow.models.resources`にPrompt用の権限自動付与
+  クラスが存在しないため、サービスプリンシパルにPrompt Registryオブジェクトへの読み取り
+  権限が自動付与されていないと推測される。プロンプトの改訂をデプロイ済みエンドポイントに
+  確実に反映したい場合は、サービスプリンシパルへの手動権限付与を検討すること。
 
 ## セットアップ手順
 
