@@ -51,6 +51,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import uuid
 
 import mlflow
 from databricks.sdk import WorkspaceClient
@@ -427,6 +428,29 @@ class RagAgent(ResponsesAgent):
     def _question(self, request: ResponsesAgentRequest) -> str:
         return request.input[-1].content
 
+    def _resolve_session_and_user(self, request: ResponsesAgentRequest) -> tuple[str, str | None]:
+        """MLflow Trace の session_id / user を解決する。
+
+        OpenAI Responses API互換の `request.context`（`mlflow.types.responses.ChatContext`）が
+        `conversation_id` / `user_id` を持っている（実機で型を確認済み）。クライアントが
+        同一の会話（複数ターン）で同じ `conversation_id` を渡せば、MLflow Experimentの
+        Traces画面で「Session」単位にグルーピングして分析できる
+        （`mlflow.update_current_trace(session_id=...)` が `mlflow.trace.session` という
+        メタデータキーに保存する仕様。README「エージェントの実行方法」参照）。
+
+        クライアントが `conversation_id` を渡さない単発リクエストの場合は、リクエストごとに
+        新しいUUIDを採番する（1リクエスト=1セッションとして扱うフォールバック。既存の
+        `session_type` タグ（single_turn/multi_turn。リクエスト内`request.input`の長さで判定）
+        とは別の概念であることに注意: `session_id`は複数回のAPI呼び出しをまたいだ会話全体を
+        束ねるためのもの）。
+        """
+        context = request.context
+        conversation_id = context.conversation_id if context else None
+        user_id = (context.user_id if context else None) or request.user
+        if not conversation_id:
+            conversation_id = str(uuid.uuid4())
+        return conversation_id, user_id
+
     def _prepare(self, request: ResponsesAgentRequest) -> tuple[str, list[Document], str]:
         """Trace tags/metadataの一括設定 + Retriever呼び出し + メッセージ組み立てをまとめて行う。
 
@@ -438,6 +462,7 @@ class RagAgent(ResponsesAgent):
         is_admin, visible_departments = _get_user_clearance(self._client)
         session_type = "multi_turn" if len(request.input) > 1 else "single_turn"
         system_prompt, prompt_version = _load_system_prompt()
+        session_id, user_id = self._resolve_session_and_user(request)
 
         # ★処理開始時に一括設定。以降のRetriever呼び出し（_search_chunks）では
         # tags/metadataの重複設定を行わない。
@@ -448,6 +473,8 @@ class RagAgent(ResponsesAgent):
                 session_type=session_type,
             ),
             metadata=_build_trace_metadata(prompt_version=prompt_version),
+            session_id=session_id,
+            user=user_id,
         )
 
         documents = _search_chunks(

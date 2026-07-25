@@ -459,6 +459,43 @@ traces.groupby("request_metadata.llm_endpoint")["assessments.correctness"].mean(
 `RagAgent.predict()`をそのまま呼ぶため、Agent Evaluation実行時に生成されるTraceにも
 同じtags/metadataが自動的に付与される（評価専用の別実装を用意する必要がない）。
 
+### Session分析用のトレース（session_id / user）
+
+MLflow ExperimentのTraces画面で「Session」単位に会話をグルーピングして分析できるよう、
+`RagAgent._resolve_session_and_user()`が`request.context`（OpenAI Responses API互換の
+`ChatContext`。実機で`conversation_id`/`user_id`の2フィールドを持つことを確認済み）から
+セッションID・ユーザーIDを取り出し、`mlflow.update_current_trace(session_id=...,
+user=...)`に渡す（`session_id`は`mlflow.trace.session`、`user`は`mlflow.trace.user`という
+メタデータキーに保存される、MLflow 3の標準的な仕組み）。
+
+クライアントが`context.conversation_id`を渡さない単発リクエストの場合は、リクエストごとに
+新しいUUIDを採番してフォールバックする（1リクエスト=1セッション扱い）。既存の
+`session_type`タグ（そのリクエスト単体が`request.input`内に複数ターンの履歴を含むか
+どうかの判定）とは独立した概念で、`session_id`は**複数回のAPI呼び出しをまたいだ会話全体**を
+束ねるためのものである。
+
+**実機検証（2026-07-26、モデルversion 9をデプロイして実施）**: 4つの会話セッション
+（`session-general-info-001`〜`session-engineering-004`、それぞれ別の`user_id`）× 計11ターンの
+実際のチャットを、デプロイ済みAgent Serving Endpointに対してHTTPで実行した
+（会話履歴を`request.input`に蓄積しながら送信し、実際のチャットクライアントの挙動を再現）。
+その後 `GET /api/2.0/mlflow/traces` で確認したところ、11件のTraceが**指定した`session_id`
+ごとに正しくグルーピングされ**、`user`もセッションごとに一致していることを確認した:
+
+```
+session=session-general-info-001  (3 traces, user=user-akiko)
+session=session-finance-002       (3 traces, user=user-taro)
+session=session-hr-003            (3 traces, user=user-hanako)
+session=session-engineering-004   (2 traces, user=user-kenji)
+```
+
+各セッション内の2ターン目以降は`session_type=multi_turn`タグに正しく切り替わることも
+確認済み（1ターン目は`single_turn`）。`session-finance-002`/`session-hr-003`/
+`session-engineering-004`はいずれもABACで非公開のdepartmentに関する質問を含むため、
+「関連する社内文書が見つかりませんでした」という拒否応答と、`department=general`のみが
+見える正しい応答が同一セッション内に混在するデータになっており、Session単位での
+品質分析（例: あるユーザーが同じセッション内で何回拒否されたか）のサンプルデータとしても
+使える。
+
 ## Prompt Registryを主系にした運用（フォールバック方針）
 
 `agent.py`の`_load_system_prompt()`は**MLflow Prompt Registryを主系（プライマリのソース）
@@ -681,6 +718,124 @@ ABACフィルタが評価対象の全ケース（正例・負例の両方）で�
    databricks bundle run rag_eval_job -t dev                 # 評価データセット投入 + 評価実行
    ```
 6. Genie Spaceは手動で作成する（「項目3」参照）。
+
+## エージェントの実行方法
+
+デプロイ済みのRAG Agentを実際に呼び出す方法をまとめる。いずれも実機で動作確認済み。
+複数ターンの会話をひとつの`session_id`にまとめてMLflow ExperimentのSession分析を
+使いたい場合は、**②〜④のいずれの方法でも`context.conversation_id`（および任意で
+`context.user_id`）を渡すこと**（STEP08「Session分析用のトレース」参照）。渡さない場合は
+リクエストごとに新しいセッションとして扱われる。
+
+### ① Databricks Review App（UI・非エンジニア向け）
+
+`databricks bundle run rag_agent_deploy_job -t dev`の実行ログに表示される
+`Review App`のURLをブラウザで開くと、チャットUIから直接Agentと対話できる
+（`agents.deploy()`が自動的に作成する）。動作確認・非エンジニアによる試験利用に向く。
+Review App側がセッション（会話単位のURL/タブ）を管理するため、`conversation_id`を
+意識する必要はない。
+
+### ② HTTP（curl）— サービス間連携・スクリプトから叩く場合
+
+```bash
+TOKEN=$(databricks auth token -o json | python3 -c "import json,sys; print(json.load(sys.stdin)['access_token'])")
+HOST=https://dbc-a2d384f2-d156.cloud.databricks.com
+ENDPOINT=dev_ultia0602_rag_agent_dev_rag_agent   # 実際のエンドポイント名は `databricks serving-endpoints list` で確認
+
+curl -X POST "$HOST/serving-endpoints/$ENDPOINT/invocations" \
+  -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{
+        "input": [{"role": "user", "content": "サポート窓口を教えてください"}],
+        "context": {"conversation_id": "conv-001", "user_id": "alice"}
+      }'
+```
+
+2ターン目以降は、これまでの会話履歴（ユーザー発言 + Agentの応答）を`input`配列に
+蓄積して送り、同じ`conversation_id`を渡す（一般的なチャットクライアントの実装パターン）。
+このリポジトリでは実際にこの方式で4セッション×計11ターンの会話データを生成し、
+MLflowのSession分析用データとして投入した（STEP08参照）。
+
+### ③ Databricks SDK（Python）— `serving_endpoints.query()`は非推奨（実機で不具合を確認）
+
+```python
+from databricks.sdk import WorkspaceClient
+
+w = WorkspaceClient()
+response = w.serving_endpoints.query(
+    name="dev_ultia0602_rag_agent_dev_rag_agent",
+    input=[{"role": "user", "content": "サポート窓口を教えてください"}],
+)
+print(response.as_dict())
+```
+
+**★実機で判明した制約**: 上記を実際に実行したところ、HTTPレベルでは成功しているものの
+`response.as_dict()`は`{'id': '...', 'served-model-name': '...'}`のみを返し、
+**Agentの実際の応答本文が失われる**ことを確認した。`databricks-sdk`の
+`QueryEndpointResponse`（`choices`/`predictions`/`outputs`等のフィールドを持つ）が、
+本Agentが返すOpenAI Responses API形式（`output`フィールド）を認識できないためと考えられる
+（`resp.choices`は空リスト、`resp.predictions`は`None`だった）。そのため
+**`serving_endpoints.query()`はこのAgentには使わず、②のHTTP直叩きか、次の④
+`mlflow.deployments`クライアントを使うこと。**
+
+### ④ MLflow Deployments Client（Python、MLflow標準API経由。SDK経由で使うなら推奨）
+
+```python
+import mlflow.deployments
+
+client = mlflow.deployments.get_deploy_client("databricks")
+response = client.predict(
+    endpoint="dev_ultia0602_rag_agent_dev_rag_agent",
+    inputs={
+        "input": [{"role": "user", "content": "サポート窓口を教えてください"}],
+        "context": {"conversation_id": "conv-001", "user_id": "alice"},
+    },
+)
+print(response)
+# -> {'object': 'response', 'output': [{'type': 'message', 'id': 'answer',
+#     'content': [{'text': '...', 'type': 'output_text', ...}], 'role': 'assistant'}], 'id': '...'}
+```
+
+③とは異なり、`output`フィールドを含む完全なレスポンスが返り、`context`（`conversation_id`/
+`user_id`）も正しく`mlflow.trace.session`/`mlflow.trace.user`に反映されることを実機確認済み
+（`session=conv-001, user=alice`がTraceに実際に記録されることを確認した）。
+
+### ⑤ ローカルでの直接実行（開発・デバッグ用。実際のエンドポイントにはデプロイしない）
+
+`agent.py`は自己完結しているため、必要な環境変数さえ設定すればモデルをデプロイせずに
+ローカルから直接呼び出せる（本リポジトリの開発中もこの方法で繰り返し動作確認した）。
+
+```bash
+export RAG_CATALOG=workspace
+export RAG_UPSTREAM_SCHEMA=dev_ultia0602_rag_dev   # 実際の値は要確認
+export RAG_SCHEMA=dev_ultia0602_rag_agent_dev       # 実際の値は要確認
+export RAG_WAREHOUSE_ID=<warehouse_id>
+export RAG_LLM_ENDPOINT=databricks-meta-llama-3-3-70b-instruct
+
+python3 -c "
+import sys; sys.path.insert(0, 'src')
+from rag_agent.agent import AGENT
+from mlflow.types.responses import ResponsesAgentRequest
+
+req = ResponsesAgentRequest(
+    input=[{'role': 'user', 'content': 'サポート窓口を教えてください'}],
+    context={'conversation_id': 'local-test-1', 'user_id': 'dev-user'},
+)
+resp = AGENT.predict(req)
+print(resp.output[0].content[0]['text'])
+"
+```
+
+このとき使われるDatabricks認証は、ローカルの`databricks auth login`で設定した
+OAuthユーザーの権限になる（デプロイ済みエンドポイントとは異なり、サービスプリンシパルでは
+ない）。そのためABACの見え方も実行者自身の権限に従う点に注意（本README「事前調査で
+分かったこと」参照）。
+
+### ⑥ バッチ・評価目的での実行
+
+`eval/run_evaluation.py`の`predict_fn`が`RagAgent.predict()`を直接呼ぶ実装になっている
+ため、`databricks bundle run rag_eval_job -t dev`を実行すると評価データセットの
+全質問に対してAgentを一括実行できる（「項目7: Agent Evaluation」参照）。
 
 ## テスト
 

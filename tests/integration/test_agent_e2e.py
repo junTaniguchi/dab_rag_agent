@@ -105,3 +105,73 @@ def test_trace_has_expected_tags_and_metadata():
     assert expected_metadata_keys.issubset(metadata.keys())
     assert metadata["retriever_top_k"] == "5"
     assert metadata["llm_endpoint"] == os.environ["RAG_LLM_ENDPOINT"]
+
+
+@pytest.mark.skipif(not _has_env(), reason="RAG_* environment variables not set")
+def test_trace_session_id_and_user_come_from_request_context():
+    """STEP08「Session分析用のトレース」の実装を検証する。
+
+    request.context.conversation_id/user_id が mlflow.trace.session/mlflow.trace.user
+    としてTraceに反映されることを、実際に2ターン分呼び出して確認する（同じconversation_id
+    を使い回すと同じsessionとして扱われることを確認するのが主目的）。
+    """
+    import mlflow
+    from mlflow.types.responses import ResponsesAgentRequest
+
+    from rag_agent.agent import AGENT
+
+    conversation_id = "pytest-integration-session"
+    user_id = "pytest-integration-user"
+
+    history = [{"role": "user", "content": "サポート窓口を教えてください"}]
+    request = ResponsesAgentRequest(
+        input=history,
+        context={"conversation_id": conversation_id, "user_id": user_id},
+    )
+    response = AGENT.predict(request)
+
+    trace_id = mlflow.get_last_active_trace_id()
+    trace = mlflow.get_trace(trace_id, flush=True)
+    metadata = trace.info.trace_metadata or {}
+    assert metadata.get("mlflow.trace.session") == conversation_id
+    assert metadata.get("mlflow.trace.user") == user_id
+    # 1ターン目なのでsingle_turn
+    assert trace.info.tags.get("session_type") == "single_turn"
+
+    # 2ターン目: 会話履歴を蓄積して同じconversation_idで呼び出す
+    answer_text = response.output[0].content[0]["text"]
+    history.append({"role": "assistant", "content": answer_text})
+    history.append({"role": "user", "content": "ありがとうございました"})
+    request2 = ResponsesAgentRequest(
+        input=history,
+        context={"conversation_id": conversation_id, "user_id": user_id},
+    )
+    AGENT.predict(request2)
+
+    trace_id2 = mlflow.get_last_active_trace_id()
+    trace2 = mlflow.get_trace(trace_id2, flush=True)
+    metadata2 = trace2.info.trace_metadata or {}
+    assert metadata2.get("mlflow.trace.session") == conversation_id
+    # 2ターン目はmulti_turn
+    assert trace2.info.tags.get("session_type") == "multi_turn"
+
+
+@pytest.mark.skipif(not _has_env(), reason="RAG_* environment variables not set")
+def test_trace_session_id_falls_back_to_generated_uuid_without_context():
+    """context未指定の単発リクエストでも、フォールバックとしてUUIDのsession_idが
+    必ず付与されることを検証する（Session分析上、session_idが欠落したTraceを作らないため）。
+    """
+    import mlflow
+    from mlflow.types.responses import ResponsesAgentRequest
+
+    from rag_agent.agent import AGENT
+
+    request = ResponsesAgentRequest(input=[{"role": "user", "content": "こんにちは"}])
+    AGENT.predict(request)
+
+    trace_id = mlflow.get_last_active_trace_id()
+    trace = mlflow.get_trace(trace_id, flush=True)
+    metadata = trace.info.trace_metadata or {}
+    session_id = metadata.get("mlflow.trace.session")
+    assert session_id  # 空でもNoneでもない
+    assert "mlflow.trace.user" not in metadata or metadata.get("mlflow.trace.user") is None
